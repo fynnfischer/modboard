@@ -17,10 +17,16 @@ whether this run found it ``new``, ``modified`` or ``unchanged``, so the passes
 after this one can skip what they have already seen. Whatever a course no
 longer lists is deleted from disk.
 
+Every item also carries a ``source_id`` (see :func:`source_id`): the name
+everything downstream cites it by. Unlike ``stored_path`` it survives an edit,
+a re-upload and a renamed course, so a citation made from one harvest still
+resolves after the next.
+
 Layout produced::
 
     <root>/
       manifest.json                 index with provenance for every item
+      index.sqlite                  search index (src/storage/index.py)
       <course_id>-<shortname>/
         text/0007_page_<slug>.html
         files/0003_<slug>.pdf
@@ -50,6 +56,7 @@ from ..config import (
     EXTRACTION_FILENAME,
     HARVEST_INCLUDE_FORUM_POSTS,
     HARVEST_INCLUDE_LESSON_FILES,
+    INDEX_FILENAME,
     MANIFEST_FILENAME,
     MAX_FILE_BYTES,
     MAX_NAME_LENGTH,
@@ -65,11 +72,106 @@ log = get_logger("harvest")
 #: Characters no filesystem we care about tolerates in a name.
 _UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
-#: Everything a run writes into a corpus root: the three index files, plus one
-#: directory per course. Clearing names these rather than emptying the
-#: directory, so pointing ``root`` at the wrong place deletes nothing of yours.
-_INDEX_FILENAMES = (MANIFEST_FILENAME, SCREENING_FILENAME, EXTRACTION_FILENAME)
+#: Everything a run writes into a corpus root: the index files and the search
+#: index with its WAL sidecars, plus one directory per course. Clearing names
+#: these rather than emptying the directory, so pointing ``root`` at the wrong
+#: place deletes nothing of yours.
+_INDEX_FILENAMES = (
+    MANIFEST_FILENAME, SCREENING_FILENAME, EXTRACTION_FILENAME,
+    INDEX_FILENAME, f"{INDEX_FILENAME}-wal", f"{INDEX_FILENAME}-shm",
+)
 _COURSE_DIR = re.compile(r"^\d+-")
+
+#: The revision segment of a ``pluginfile.php`` URL. Moodle bumps it when a
+#: resource is edited or re-uploaded, so it is removed before a file is named.
+_FILE_REVISION = re.compile(r"(/content/)\d+(/)")
+
+
+# ----------------------------------------------------------------------
+# Source ids
+# ----------------------------------------------------------------------
+
+
+def _short_hash(text: str) -> str:
+    """Ten hex characters of a SHA-1: plenty for one course's items."""
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+
+
+def file_identity(fileurl: Any) -> str:
+    """Reduce a file URL to what stays the same across revisions of the file.
+
+    Drops the query string, the ``webservice/`` prefix the token-authenticated
+    URL carries, and the revision number.
+    """
+    url = str(fileurl or "").split("?", 1)[0]
+    url = url.replace("/webservice/pluginfile.php", "/pluginfile.php")
+    return _FILE_REVISION.sub(r"\1-\2", url)
+
+
+def source_id(course_id: Any, origin: str, item: dict[str, Any]) -> str:
+    """Name one harvested item for as long as it exists in Moodle.
+
+    ``origin`` is ``text``, ``file`` or ``link``. The id depends on where the
+    item lives in the course, never on its content or on where it is stored:
+    ``sha256`` says which version an item is, ``stored_path`` where it sits
+    now, and this says which item it is.
+
+    * text: ``t{course}-{kind}-{anchor}``, the anchor being the forum
+      discussion, the module, the section or the block it came from
+    * file: ``f{course}-{hash}`` of :func:`file_identity`
+    * link: ``l{course}-{hash}`` of its module and URL
+
+    Two items of one course can still land on one id -- a module whose text
+    two endpoints return slightly differently. The caller makes those unique
+    with :func:`unique_id`.
+    """
+    if origin == "file":
+        return f"f{course_id}-{_short_hash(file_identity(item.get('fileurl')))}"
+    if origin == "link":
+        anchor = f"{item.get('cmid')}|{item.get('url')}"
+        return f"l{course_id}-{_short_hash(anchor)}"
+    kind = CorpusWriter.slug(item.get("kind") or "text", max_length=20)
+    for key in ("discussion_id", "cmid", "section_id", "instance"):
+        if item.get(key) not in (None, ""):
+            return f"t{course_id}-{kind}-{item[key]}"
+    return f"t{course_id}-{kind}-{_short_hash(str(item.get('name') or ''))}"
+
+
+def ensure_source_ids(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Give every item of an older manifest the ``source_id`` a new one carries.
+
+    Idempotent and in place. Items are numbered in manifest order, which is
+    harvest order, so the ids match what a harvest would hand out.
+    """
+    for course in manifest.get("courses") or []:
+        course_id = course.get("course_id")
+        taken = {
+            item["source_id"]
+            for key in ("texts", "files", "links")
+            for item in course.get(key) or []
+            if item.get("source_id")
+        }
+        for key, origin in (("texts", "text"), ("files", "file"), ("links", "link")):
+            for item in course.get(key) or []:
+                if not item.get("source_id"):
+                    item["source_id"] = unique_id(
+                        source_id(course_id, origin, item), taken
+                    )
+    return manifest
+
+
+def unique_id(candidate: str, taken: set[str]) -> str:
+    """Return ``candidate``, or it suffixed ``-2``, ``-3``... if already taken.
+
+    Harvest order is deterministic, so the same collision gets the same
+    suffix on every run.
+    """
+    chosen, attempt = candidate, 2
+    while chosen in taken:
+        chosen = f"{candidate}-{attempt}"
+        attempt += 1
+    taken.add(chosen)
+    return chosen
 
 
 # ----------------------------------------------------------------------
@@ -208,10 +310,15 @@ class CorpusWriter:
         return path
 
     def file_path(self, course_dir: Path, filename: Any) -> Path:
-        """Reserve a path for a download, keeping the original extension."""
-        safe = self.safe_name(filename)
-        suffix = Path(safe).suffix[:12]
-        stem = self.slug(Path(safe).stem)
+        """Reserve a path for a download, keeping the original extension.
+
+        The extension is split off before the name is shortened: cutting the
+        whole name to length first would cut ``.ipynb`` to ``.ipyn`` or drop it,
+        and every reader after this one routes a file by its extension.
+        """
+        original = Path(str(filename or ""))
+        suffix = re.sub(r"[^A-Za-z0-9.]", "", original.suffix)[:12]
+        stem = self.slug(original.stem if suffix else original.name)
         return self._unique(course_dir / "files", stem, suffix)
 
     def read_manifest(self) -> dict[str, Any] | None:
@@ -295,6 +402,8 @@ class CourseHarvest:
     #: modules still gets recorded twice -- which is the truth about the course.
     seen_texts: set[tuple[Any, str]] = field(default_factory=set, repr=False)
     seen_links: set[tuple[Any, str]] = field(default_factory=set, repr=False)
+    #: Source ids handed out in this course, to keep them unique.
+    taken_ids: set[str] = field(default_factory=set, repr=False)
     #: The previous harvest's items for this course, so unchanged ones are
     #: reused rather than fetched again. Texts by ``(cmid, sha256)``, files by
     #: ``fileurl``; the ``*_names`` sets only tell "modified" from "new".
@@ -928,6 +1037,11 @@ class UnstructuredHarvester:
             )
         harvest.texts.append(
             {
+                "source_id": unique_id(
+                    source_id(harvest.course_id, "text", {**meta, "kind": kind,
+                                                         "name": name}),
+                    harvest.taken_ids,
+                ),
                 "kind": kind,
                 "name": name,
                 "stored_path": stored_path,
@@ -949,7 +1063,13 @@ class UnstructuredHarvester:
         if key in harvest.seen_links:
             return
         harvest.seen_links.add(key)
-        harvest.links.append(link)
+        harvest.links.append({
+            "source_id": unique_id(
+                source_id(harvest.course_id, "link", {**link, "url": url}),
+                harvest.taken_ids,
+            ),
+            **link,
+        })
 
     @staticmethod
     def _visible_text(body: str) -> str:
@@ -994,6 +1114,10 @@ class UnstructuredHarvester:
         harvest.seen_urls.add(fileurl)
 
         record: dict[str, Any] = {
+            "source_id": unique_id(
+                source_id(harvest.course_id, "file", {"fileurl": fileurl}),
+                harvest.taken_ids,
+            ),
             **base,
             "source": source,
             "filename": filename,

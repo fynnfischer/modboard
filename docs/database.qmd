@@ -232,6 +232,7 @@ flowchart LR
 | `quizzes[]` … `lessons[]` | Step 1, appended to by step 2 | Extracted rows have `origin: "extracted"`, `cmid: null` |
 | `grading[]` | Step 2 only | Starts `[]` |
 | `mandatory_onsite[]` | Step 2 only | Starts `[]` |
+| `notes` | Step 2 only | Contradictions and rules no field holds; `null` when none |
 | `sync` | Both | `fetched_at`, `extracted_at`, `extraction_model` |
 
 ## Example: one real course
@@ -283,9 +284,11 @@ verbatim.
       "name": "Challenge 1 (OS Tools Lab)",
       "due_date": "2026-10-16",
       "due_time": null,
+      "due_at": 1792187940,
       "description": "Scored challenge at the end of the OS Tools Lab (weeks 1-5), worth 7P in the semester plan.",
       "origin": "extracted",
-      "source": "31803-ds-osi-hs26/files/0009_semesterplanung.png",
+      "source": "f31803-4bcde7d163",
+      "source_name": "semesterplanung.png",
       "confidence": "medium",
       "quote": "Challenge 16. October ** 7P"
     }
@@ -298,7 +301,8 @@ verbatim.
       "weight_percent": 20,
       "type": "other",
       "description": "Per-person scored challenges (open book, exam conditions) plus the end-of-semester team project with results presentation.",
-      "source": "31803-ds-osi-hs26/files/0008_osi-logistics-hs26-ds.pdf",
+      "source": "f31803-8933637bd9",
+      "source_name": "osi-logistics-hs26-ds.pdf",
       "confidence": "high",
       "quote": "The challenge and project result counts 20% towards the nal module grade.",
       "origin": "extracted"
@@ -308,7 +312,8 @@ verbatim.
       "weight_percent": 80,
       "type": "exam",
       "description": "Machine-written electronic exam, on site with BYOD, conducted purely in a text terminal.",
-      "source": "31803-ds-osi-hs26/files/0008_osi-logistics-hs26-ds.pdf",
+      "source": "f31803-8933637bd9",
+      "source_name": "osi-logistics-hs26-ds.pdf",
       "confidence": "high",
       "quote": "The exam result counts 80% towards the nal module grade.",
       "origin": "extracted"
@@ -320,12 +325,14 @@ verbatim.
       "time": null,
       "name": "Challenge 1 (OS Tools Lab)",
       "description": "Challenge at the end of lab week 5, solved under exam conditions. Labs are on site, so presence is inferred.",
-      "source": "31803-ds-osi-hs26/files/0009_semesterplanung.png",
+      "source": "f31803-4bcde7d163",
+      "source_name": "semesterplanung.png",
       "confidence": "medium",
       "quote": "Challenge 16. October ** 7P",
       "origin": "extracted"
     }
   ],
+  "notes": null,
   "sync": {
     "fetched_at": 1791391302,
     "extracted_at": 1791391511,

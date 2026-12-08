@@ -26,6 +26,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -49,6 +50,7 @@ from ..config import (
     SCREENING_FILENAME,
 )
 from ..logs import echo, get_logger
+from .account import classify
 from .documents import CorpusReader, ReadableDocument
 from .merge import MergeReport, merge_additive
 from .screen import resolve_api_key
@@ -58,7 +60,7 @@ log = get_logger("extract")
 #: Reused by every proposal entry: where it came from and how sure the model is.
 _PROVENANCE = {
     "source": {"type": "string",
-               "description": "The document path, exactly as given in its header."},
+               "description": "The document id, exactly as given after `id:` in its header."},
     "confidence": {"type": "string", "enum": list(EXTRACT_CONFIDENCE_LEVELS)},
     "quote": {"type": "string",
               "description": "Short verbatim excerpt from the document supporting this."},
@@ -165,6 +167,9 @@ class CourseExtraction:
     extracted_at: int | None = None
     #: True when the proposal came from the previous report, not a call.
     reused: bool = False
+    #: Why the previous proposal was merged although the input changed: the
+    #: call failed, and an older answer beats a course rebuilt without one.
+    restored: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return the report entry for this course."""
@@ -180,6 +185,7 @@ class CourseExtraction:
             "input_fingerprint": self.input_fingerprint,
             "extracted_at": self.extracted_at,
             "reused": self.reused,
+            "restored": self.restored,
             "proposal": self.proposal,
             "merge": self.merge.as_dict() if self.merge else None,
         }
@@ -219,6 +225,11 @@ class FieldExtractor:
         self.use_fallbacks = use_fallbacks
         self.on_message = on_message
         self._anthropic = anthropic
+        #: Set by the first error no further call can get past (an empty
+        #: balance, a rejected key); the courses after it make no call.
+        self._abort = threading.Event()
+        self._abort_reason = ""
+        self._abort_kind: str | None = None
         self.client = anthropic.Anthropic(
             api_key=resolve_api_key(),
             max_retries=EXTRACT_MAX_RETRIES,
@@ -236,12 +247,31 @@ class FieldExtractor:
         course_ids: list[int] | None = None,
         *,
         write: bool = True,
+        restore_only: str | None = None,
     ) -> dict[str, Any]:
-        """Extend every screened course. ``write=False`` saves nothing."""
+        """Extend every screened course. ``write=False`` saves nothing.
+
+        ``restore_only`` makes no call: every course with a previous proposal
+        gets it merged again, with this as the reason. It is for a sync whose
+        screening could not finish -- the database was already rebuilt from
+        Moodle, and without this the extracted grading would be gone from it.
+        """
+        cached = self._previous_proposals()
+        if restore_only is not None:
+            started = time.monotonic()
+            results = [
+                self._restore_course(course_id, previous, restore_only)
+                for course_id, previous in sorted(cached.items())
+                if course_ids is None or course_id in course_ids
+            ]
+            for result in results:
+                self._announce(result)
+            self._save(results, write)
+            return self._build_report(results, time.monotonic() - started, write=write)
+
         screening = self._load_screening()
         relevant = self._relevant_by_course(screening, course_ids)
         fingerprints = self._fingerprints(screening)
-        cached = self._previous_proposals()
         if not relevant:
             self.on_message("No documents were marked relevant -- nothing to extract.")
             log.warning("no documents were marked relevant -- nothing to extract")
@@ -279,17 +309,24 @@ class FieldExtractor:
                 results.append(result)
                 self._announce(result)
         elapsed = time.monotonic() - started
-
-        if write:
-            saved = 0
-            for result in results:
-                if result.document is not None and result.merge and result.merge.applied:
-                    self.store.save(result.document)
-                    saved += 1
-            self.on_message("Saved extended documents to the store.")
-            log.info("saved %d extended course document(s) to the store", saved)
-
+        self._save(results, write)
         return self._build_report(results, elapsed, write=write)
+
+    def _save(self, results: list[CourseExtraction], write: bool) -> None:
+        """Store every extended course record, unless ``write`` is off."""
+        if not write:
+            return
+        saved = 0
+        for result in results:
+            # Notes alone are worth saving: a course whose documents only
+            # contradict each other adds nothing to the fields.
+            if result.document is not None and (
+                (result.merge and result.merge.applied) or result.notes
+            ):
+                self.store.save(result.document)
+                saved += 1
+        self.on_message("Saved extended documents to the store.")
+        log.info("saved %d extended course document(s) to the store", saved)
 
     def _announce(self, result: CourseExtraction) -> None:
         """Print one line summarising a course's result."""
@@ -298,6 +335,11 @@ class FieldExtractor:
             log.error("%s (%s) failed: %s", result.shortname, result.course_id, result.error)
             return
         counts = result.merge.as_dict()["counts"] if result.merge else {"applied": 0, "rejected": 0}
+        if result.restored:
+            self.on_message(f"  {result.shortname}: kept the last sync's results -- {result.restored}")
+            log.warning("%s (%s): previous proposal merged again: %s",
+                        result.shortname, result.course_id, result.restored)
+            return
         self.on_message(
             f"  {result.shortname}: {counts['applied']} added, "
             f"{counts['rejected']} rejected, {len(result.documents_read)} doc(s) read"
@@ -442,19 +484,74 @@ class FieldExtractor:
                 result.error = "no readable relevant documents"
                 return result
 
+            if self._abort.is_set():
+                return self._restore(result, document, previous,
+                                     f"not attempted: {self._abort_reason}")
             try:
                 proposal, usage = self._propose(document, documents)
             except Exception as exc:
-                result.error = f"{type(exc).__name__}: {exc}"
-                return result
+                kind = classify(exc)
+                if kind and not self._abort.is_set():
+                    self._abort_reason = getattr(exc, "message", None) or str(exc)
+                    self._abort_kind = kind
+                    self._abort.set()
+                    log.error("fatal API error, no further calls: %s", self._abort_reason)
+                return self._restore(result, document, previous, f"{type(exc).__name__}: {exc}")
             result.input_tokens, result.output_tokens = usage
             result.extracted_at = int(time.time())
 
+        return self._merge(result, document, proposal)
+
+    def _restore_course(
+        self, course_id: int, previous: dict[str, Any], reason: str
+    ) -> CourseExtraction:
+        """Merge a course's previous proposal again, making no call."""
+        document = self.store.load(course_id)
+        shortname = str((document or {}).get("general", {}).get("shortname") or course_id)
+        result = CourseExtraction(course_id=course_id, shortname=shortname)
+        if document is None:
+            result.error = "no course document in the store -- run the sync first"
+            return result
+        return self._restore(result, document, previous, reason)
+
+    def _restore(
+        self,
+        result: CourseExtraction,
+        document: dict[str, Any],
+        previous: dict[str, Any] | None,
+        reason: str,
+    ) -> CourseExtraction:
+        """Fall back to the previous proposal after a failed call, or record
+        the failure when there is none.
+
+        The previous fingerprint is kept, not the current one, so the next
+        sync sees the input changed and asks the model again.
+        """
+        if not previous or not previous.get("proposal"):
+            result.error = reason
+            return result
+        result.restored = reason
+        result.reused = True
+        result.input_fingerprint = previous.get("input_fingerprint")
+        result.extracted_at = previous.get("extracted_at")
+        result.documents_read = list(previous.get("documents_read") or [])
+        result.documents_skipped = list(previous.get("documents_skipped") or [])
+        return self._merge(result, document, previous["proposal"])
+
+    def _merge(
+        self, result: CourseExtraction, document: dict[str, Any], proposal: dict[str, Any]
+    ) -> CourseExtraction:
+        """Merge ``proposal`` into the course record and keep the outcome."""
         result.proposal = proposal
         result.notes = str(proposal.get("notes") or "").strip()
         merged, merge_report = merge_additive(
             document, proposal, min_confidence=self.min_confidence
         )
+        # The notes hold what fits no field -- a syllabus contradicting the
+        # slides, a pass rule -- so they travel with the record, not only in
+        # the report. Not subject to the merge: nothing from the API owns them.
+        merged["notes"] = result.notes or None
+        name_sources(merged, self.reader.source_lookup())
         result.document = merged
         result.merge = merge_report
         # Bookkeeping about the pass itself.
@@ -542,7 +639,7 @@ class FieldExtractor:
         content.append({
             "type": "text",
             "text": f"\nThe {len(documents)} document(s) this course's screening pass "
-                    "marked relevant follow. Cite them by the path in each header.",
+                    "marked relevant follow. Cite them by the id in each header.",
         })
         for doc in documents:
             content.append({"type": "text", "text": f"\n--- DOCUMENT {doc.describe()}"})
@@ -577,6 +674,8 @@ class FieldExtractor:
             "corpus_root": str(self.reader.root),
             "saved": write,
             "elapsed_seconds": round(elapsed, 1),
+            "aborted": self._abort_reason or None,
+            "aborted_kind": self._abort_kind,
             "totals": {
                 "courses": len(results),
                 "applied": applied,
@@ -584,6 +683,7 @@ class FieldExtractor:
                 "conflicts": len(conflicts),
                 "errors": sum(1 for r in results if r.error),
                 "reused": sum(1 for r in results if r.reused),
+                "restored": sum(1 for r in results if r.restored),
                 "input_tokens": sum(r.input_tokens or 0 for r in results),
                 "output_tokens": sum(r.output_tokens or 0 for r in results),
             },
@@ -609,3 +709,28 @@ class FieldExtractor:
         path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         self.on_message(f"Wrote {path}")
         return report
+
+
+def name_sources(document: dict[str, Any], lookup: dict[str, dict[str, str]]) -> None:
+    """Give every extracted entry a ``source_name`` a person can read.
+
+    ``source`` is a source id, which is stable but means nothing to a reader;
+    the dashboard shows the name instead. A proposal from before source ids
+    cites a stored path, which is translated to the id here so every entry in
+    the document cites the same way. In place.
+    """
+    def annotate(entry: dict[str, Any]) -> None:
+        found = lookup.get(str(entry.get("source") or ""))
+        if found:
+            entry["source"] = found["source_id"]
+            entry["source_name"] = found["name"]
+
+    for key in ("grading", "mandatory_onsite", *EXTRACT_ACTIVITY_ARRAYS.values()):
+        for entry in document.get(key) or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("source"):
+                annotate(entry)
+            for provenance in (entry.get("extracted_fields") or {}).values():
+                if isinstance(provenance, dict):
+                    annotate(provenance)

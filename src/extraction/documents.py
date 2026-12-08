@@ -8,7 +8,9 @@ Three readable shapes come out, matching the content-block types the Messages
 API accepts:
 
 ``text``
-    HTML stripped to its visible words, plus plain-text formats.
+    HTML stripped to its visible words, plain-text formats and notebooks,
+    Office and OpenDocument files, and the text members of ZIP archives.
+    Which reader a file gets is decided in :mod:`.text`.
 ``image``
     Raster images, base64 in an ``image`` block.
 ``pdf``
@@ -25,14 +27,13 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
-import html
 import json
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
 from ..config import (
+    ARCHIVE_SUFFIXES,
     IMAGE_SUFFIXES,
     INERT_SUFFIXES,
     MANIFEST_FILENAME,
@@ -41,10 +42,14 @@ from ..config import (
     MAX_TEXT_CHARS,
     MIN_CHARS_PER_PAGE,
     NEEDS_CONVERSION_SUFFIXES,
+    OFFICE_SUFFIXES,
     TEXT_SUFFIXES,
-    TRUNCATED_SUFFIXES,
 )
+from ..data_retention.corpus import ensure_source_ids
 from ..logs import get_logger
+from .text import archive_text, file_suffix, notebook_text, office_text, plain_text, visible_text
+
+__all__ = ["CorpusReader", "ReadableDocument", "notebook_text", "visible_text"]
 
 log = get_logger("corpus.reader")
 
@@ -64,7 +69,7 @@ class ReadableDocument:
     is set, ``blocks`` is empty and the reason says why.
     """
 
-    #: Path relative to the corpus root -- the stable id for this document.
+    #: Path relative to the corpus root: where the document is stored now.
     stored_path: str
     #: ``text`` from the manifest's ``texts[]``, or ``file`` from ``files[]``.
     origin: str
@@ -84,13 +89,22 @@ class ReadableDocument:
     chars: int = 0
 
     @property
+    def source_id(self) -> str:
+        """The stable name this document is cited by; see ``corpus.source_id``."""
+        return str(self.meta.get("source_id") or self.stored_path)
+
+    @property
     def is_readable(self) -> bool:
         """True when the document has content blocks and no failure reason."""
         return self.unreadable is None and bool(self.blocks)
 
     def describe(self) -> str:
         """Return a one-line provenance header for the model's prompt."""
-        parts = [f"path: {self.stored_path}", f"name: {self.name or '(unnamed)'}"]
+        parts = [
+            f"id: {self.source_id}",
+            f"path: {self.stored_path}",
+            f"name: {self.name or '(unnamed)'}",
+        ]
         for key in ("kind", "modname", "module_name", "section", "source"):
             value = self.meta.get(key)
             if value:
@@ -116,7 +130,11 @@ class CorpusReader:
         manifest_path = self.root / MANIFEST_FILENAME
         if not manifest_path.exists():
             raise FileNotFoundError(f"No {MANIFEST_FILENAME} in {self.root}")
-        self.manifest: dict[str, Any] = json.loads(manifest_path.read_text())
+        # Older manifests predate source ids; they get the ones a harvest
+        # would hand out, so citations look the same either way.
+        self.manifest: dict[str, Any] = ensure_source_ids(
+            json.loads(manifest_path.read_text())
+        )
         log.info(
             "reading corpus at %s: %d course(s), harvested %s",
             self.root,
@@ -127,6 +145,25 @@ class CorpusReader:
     def __repr__(self) -> str:
         """Describe the reader and its root."""
         return f"CorpusReader(root={str(self.root)!r})"
+
+    def source_lookup(self) -> dict[str, dict[str, str]]:
+        """Map each item's source id *and* stored path to its id and name.
+
+        Both keys, because a citation made before source ids existed names a
+        path.
+        """
+        lookup: dict[str, dict[str, str]] = {}
+        for course in self.courses():
+            for key in ("texts", "files"):
+                for item in course.get(key) or []:
+                    entry = {
+                        "source_id": item["source_id"],
+                        "name": str(item.get("name") or item.get("filename") or ""),
+                    }
+                    lookup[item["source_id"]] = entry
+                    if item.get("stored_path"):
+                        lookup[item["stored_path"]] = entry
+        return lookup
 
     # -- iteration ---------------------------------------------------------
 
@@ -172,13 +209,15 @@ class CorpusReader:
             origin="file",
             name=str(item.get("filename") or ""),
             meta={k: v for k, v in item.items()
-                  if k in {"modname", "module_name", "section", "source", "mimetype",
-                           "cmid", "filesize", "timemodified", "fileurl",
+                  if k in {"source_id", "modname", "module_name", "section", "source",
+                           "mimetype", "cmid", "filesize", "timemodified", "fileurl",
                            "sha256", "retrieved_at", "change"}},
         )
         path = self.root / doc.stored_path
-        suffix = path.suffix.lower()
-        suffix = TRUNCATED_SUFFIXES.get(suffix, suffix)
+        if not path.exists():
+            doc.unreadable = "file missing from corpus"
+            return doc
+        suffix = file_suffix(path, filename=item.get("filename"), mimetype=item.get("mimetype"))
 
         if suffix in INERT_SUFFIXES:
             doc.unreadable = f"inert format ({suffix or 'no extension'})"
@@ -187,25 +226,21 @@ class CorpusReader:
             # Deliberately *not* "not relevant": nothing here can open it yet.
             doc.unreadable = f"needs conversion ({suffix})"
             return doc
-        if not path.exists():
-            doc.unreadable = "file missing from corpus"
-            return doc
 
         if suffix == ".pdf":
             return self._read_pdf(doc, path)
         if suffix in IMAGE_SUFFIXES:
             return self._read_image(doc, path, IMAGE_SUFFIXES[suffix])
-        if suffix in TEXT_SUFFIXES or suffix == "":
-            try:
-                raw = path.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                doc.unreadable = f"could not read file: {exc}"
-                return doc
-            if suffix == ".ipynb":
-                raw = notebook_text(raw)
-            if suffix in {".html", ".htm", ".xml"}:
-                raw = visible_text(raw)
-            return self._as_text(doc, raw)
+        try:
+            if suffix in TEXT_SUFFIXES:
+                return self._as_text(doc, plain_text(path, suffix))
+            if suffix in OFFICE_SUFFIXES:
+                return self._as_text(doc, office_text(path, suffix))
+            if suffix in ARCHIVE_SUFFIXES:
+                return self._as_text(doc, archive_text(path))
+        except Exception as exc:  # unreadable bytes, a broken zip, bad XML
+            doc.unreadable = f"could not read {suffix} file: {exc}"
+            return doc
 
         doc.unreadable = f"unhandled format ({suffix})"
         return doc
@@ -273,42 +308,3 @@ class CorpusReader:
                        "data": base64.standard_b64encode(data).decode()},
         }]
         return doc
-
-
-# ----------------------------------------------------------------------
-# Text helpers
-# ----------------------------------------------------------------------
-
-_SCRIPT_RE = re.compile(r"<(script|style)\b.*?</\1>", re.S | re.I)
-_TAG_RE = re.compile(r"<[^>]+>")
-_BLANKS_RE = re.compile(r"\n{3,}")
-
-
-def visible_text(markup: str) -> str:
-    """Strip HTML to the words a reader would see, preserving block structure.
-
-    Tags become whitespace rather than nothing, so adjacent table cells do not
-    run together and a tabular layout stays legible as rows.
-    """
-    text = _SCRIPT_RE.sub(" ", markup)
-    text = re.sub(r"<(br|/p|/div|/tr|/li|/h[1-6])\s*/?>", "\n", text, flags=re.I)
-    text = re.sub(r"</t[dh]>", "\t", text, flags=re.I)
-    text = _TAG_RE.sub(" ", text)
-    text = html.unescape(text)
-    text = "\n".join(re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines())
-    return _BLANKS_RE.sub("\n\n", text).strip()
-
-
-def notebook_text(raw: str) -> str:
-    """Extract the source and markdown cells from a notebook's JSON."""
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return raw
-    chunks = []
-    for cell in payload.get("cells") or []:
-        source = cell.get("source")
-        body = "".join(source) if isinstance(source, list) else str(source or "")
-        if body.strip():
-            chunks.append(f"[{cell.get('cell_type', 'cell')}]\n{body}")
-    return "\n\n".join(chunks)

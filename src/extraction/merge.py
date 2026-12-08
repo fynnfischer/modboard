@@ -19,15 +19,19 @@ applied or rejected with a reason.
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ..config import (
+    DEFAULT_TIMEZONE,
     ENRICHABLE_FIELDS,
     EXTRACT_ACTIVITY_ARRAYS,
     EXTRACT_CONFIDENCE_LEVELS,
     EXTRACT_MIN_CONFIDENCE,
+    EXTRACTED_DEFAULT_DUE_TIME,
     EXTRACTED_ORIGIN,
 )
 
@@ -196,11 +200,16 @@ def _merge_new_activities(
             continue
 
         known[array].add(_norm(name))
+        due_date = _coerce(entry.get("due_date"), "date")
+        due_time = _coerce(entry.get("due_time"), "time")
         merged.setdefault(array, []).append({
             "cmid": None,
             "name": name,
-            "due_date": _coerce(entry.get("due_date"), "date"),
-            "due_time": _coerce(entry.get("due_time"), "time"),
+            "due_date": due_date,
+            "due_time": due_time,
+            # The one field sorting and date filters read; the API's activities
+            # carry it, so an extracted one must too or every query skips it.
+            "due_at": due_timestamp(due_date, due_time),
             "description": str(entry.get("description") or "").strip() or None,
             "origin": EXTRACTED_ORIGIN,
             "source": entry.get("source"),
@@ -267,17 +276,46 @@ def _merge_enrichments(
         target[field_name] = value
         # Record which fields on this entry did not come from the API.
         extracted = target.setdefault("extracted_fields", {})
-        extracted[field_name] = {
+        provenance = {
             "source": entry.get("source"),
             "confidence": entry.get("confidence"),
             "quote": entry.get("quote"),
         }
+        extracted[field_name] = provenance
+        # A filled due date is only queryable once ``due_at`` follows it. The
+        # API's own ``due_at`` is never touched: only a missing one is derived.
+        if field_name in ("due_date", "due_time") and target.get("due_at") is None:
+            due_at = due_timestamp(target.get("due_date"), target.get("due_time"))
+            if due_at is not None:
+                target["due_at"] = due_at
+                extracted["due_at"] = provenance
         report.accept("enrichment", detail, **_prov(entry))
 
 
 # ----------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------
+
+
+def due_timestamp(
+    date: Any, time: Any = None, *, timezone: str = DEFAULT_TIMEZONE
+) -> int | None:
+    """Return the unix time of a ``YYYY-MM-DD`` date and ``HH:MM`` time, or ``None``.
+
+    The date is local to the institution. Without a time the deadline is the
+    end of that day (:data:`EXTRACTED_DEFAULT_DUE_TIME`).
+    """
+    date = _coerce(date, "date")
+    if date is None:
+        return None
+    time = _coerce(time, "time") or EXTRACTED_DEFAULT_DUE_TIME
+    try:
+        moment = dt.datetime.fromisoformat(f"{date}T{time}").replace(
+            tzinfo=ZoneInfo(timezone)
+        )
+    except ValueError:  # 2026-02-30 matches the pattern but is no date
+        return None
+    return int(moment.timestamp())
 
 
 def _prov(entry: dict[str, Any]) -> dict[str, Any]:

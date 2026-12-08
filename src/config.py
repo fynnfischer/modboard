@@ -159,6 +159,11 @@ MANIFEST_FILENAME = "manifest.json"
 SCREENING_FILENAME = "screening.json"
 EXTRACTION_FILENAME = "extraction.json"
 
+#: Search index over every harvested item, kept in the corpus because it is
+#: derived from it and updated with it. Not in the course database: that one
+#: is dropped on every sync, and the index is updated incrementally.
+INDEX_FILENAME = "index.sqlite"
+
 #: ``True`` clears the corpus before every harvest and pulls everything again.
 #: ``False`` updates it in place: a file is downloaded only when Moodle reports
 #: a new ``timemodified`` or size, a text is rewritten only when its content
@@ -241,7 +246,8 @@ DEFAULT_UPCOMING_DAYS = 60
 # ======================================================================
 
 #: 2 added ``retrieved_at``, ``sha256`` and ``change`` to every item.
-CORPUS_SCHEMA_VERSION = 2
+#: 3 added ``source_id``, the stable name every later pass cites an item by.
+CORPUS_SCHEMA_VERSION = 3
 
 #: Refuse a single file larger than this.
 MAX_FILE_BYTES = 128 * 1024 * 1024
@@ -288,19 +294,57 @@ IMAGE_SUFFIXES = {
 #: on the format alone.
 INERT_SUFFIXES = {
     ".css", ".js", ".map", ".ttf", ".woff", ".woff2", ".eot", ".ico", ".svg",
-    ".zip", ".tar", ".gz", ".7z", ".rar", ".mp4", ".mp3", ".mov", ".avi",
+    ".tar", ".gz", ".7z", ".rar", ".mp4", ".mp3", ".mov", ".avi",
     ".whl", ".so", ".dylib", ".exe", ".bin",
     ".rdata", ".rds", ".npy", ".npz", ".pkl", ".pt", ".h5", ".parquet",
 }
 
-#: Formats that may carry course information but cannot be opened yet.
-#: Reported as a gap, never as not relevant.
-NEEDS_CONVERSION_SUFFIXES = {
-    ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".odt",
+#: Office formats that are ZIP files of XML, read with the standard library,
+#: mapped to the members their text lives in (``*`` matches a slide or sheet).
+OFFICE_SUFFIXES = {
+    ".docx": ("word/document.xml",),
+    ".pptx": ("ppt/slides/slide*.xml", "ppt/notesSlides/notesSlide*.xml"),
+    ".xlsx": ("xl/sharedStrings.xml", "xl/worksheets/sheet*.xml"),
+    ".odt": ("content.xml",),
+    ".odp": ("content.xml",),
+    ".ods": ("content.xml",),
 }
 
-#: Suffixes the :data:`MAX_NAME_LENGTH` cap truncated, mapped back.
-TRUNCATED_SUFFIXES = {".ipyn": ".ipynb", ".htm l": ".html", ".pd": ".pdf"}
+#: Archives whose text-format members are read, within the limits below.
+ARCHIVE_SUFFIXES = {".zip"}
+ARCHIVE_MAX_MEMBERS = 200
+ARCHIVE_MAX_MEMBER_BYTES = 2 * 1024 * 1024
+
+#: Formats that may carry course information but cannot be opened yet: the
+#: binary Office formats from before 2007. Reported as a gap, never as not
+#: relevant.
+NEEDS_CONVERSION_SUFFIXES = {".doc", ".ppt", ".xls"}
+
+#: Suffixes the :data:`MAX_NAME_LENGTH` cap truncated, mapped back. Only
+#: corpora harvested before the writer kept extensions whole have these; the
+#: manifest's original ``filename`` is consulted first anyway.
+TRUNCATED_SUFFIXES = {".ipyn": ".ipynb", ".ip": ".ipynb", ".htm l": ".html", ".pd": ".pdf"}
+
+#: Moodle's ``mimetype`` -> the suffix it implies, for a file whose name
+#: carries none. Moodle localises some (a notebook arrives as
+#: "Unformatierte Textdatei"), so this is the third guess, not the first.
+MIMETYPE_SUFFIXES = {
+    "application/pdf": ".pdf",
+    "text/html": ".html",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "text/markdown": ".md",
+    "application/json": ".json",
+    "application/x-ipynb+json": ".ipynb",
+    "application/zip": ".zip",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+}
 
 #: Screening needs enough text to recognise what a document is. Truncation is
 #: recorded, so a later pass can re-read the whole file.
@@ -321,7 +365,9 @@ MAX_BINARY_BYTES = 4 * 1024 * 1024
 # LLM passes (phase 2)
 # ======================================================================
 
-SCREENING_SCHEMA_VERSION = 1
+#: 2 added ``source_id`` to every verdict and ``transcript`` to image and
+#: scanned-PDF verdicts.
+SCREENING_SCHEMA_VERSION = 2
 
 #: Pass 1 reads every document once.
 SCREEN_MODEL = "claude-haiku-4-5"
@@ -331,6 +377,10 @@ EXTRACT_MODEL = "claude-sonnet-5-5"
 
 #: A verdict is a small object; the cap only has to fit the quote.
 SCREEN_MAX_TOKENS = 1024
+
+#: An image or scanned PDF is also transcribed in the same call, so its words
+#: become searchable; the cap has to fit a dense semester plan or a few pages.
+SCREEN_TRANSCRIBE_MAX_TOKENS = 8192
 
 #: Concurrent in-flight requests. Trades latency against rate limit; the SDK
 #: retries 429s on its own.
@@ -378,6 +428,17 @@ false; an untitled screenshot showing a week-by-week table is true.
 
 When in doubt, answer true -- a later pass filters again, and a missed \
 grading rule cannot be recovered."""
+
+#: Appended to the request for an image or a scanned PDF. The transcript is
+#: asked for whatever the verdict, because search covers every document, not
+#: only the relevant ones.
+SCREEN_TRANSCRIBE_INSTRUCTION = """This document is an image or a scan, so its words exist nowhere as text. Also \
+fill `transcript` with all legible text in it, in reading order: tables as one \
+line per row with cells separated by " | ", headings on their own line, \
+handwriting where you can read it. Do not summarise or correct anything. For a \
+figure or photo with little text, describe what it shows in one sentence and \
+then give the text. Stay under about 3000 words; if the document is longer, \
+transcribe the parts about dates, deadlines, grading and organisation first."""
 
 
 # ======================================================================
@@ -444,6 +505,11 @@ ENRICHABLE_FIELDS = {
 #: API supplied, so the two stay distinguishable without rewriting a field.
 EXTRACTED_ORIGIN = "extracted"
 
+#: Time of day assumed for a deadline a document states without one, when
+#: ``due_at`` is derived from it. The end of the day, so a date-only deadline
+#: is never shown as passed while that day is still running.
+EXTRACTED_DEFAULT_DUE_TIME = "23:59"
+
 #: The pass-2 prompt. States in words what :mod:`src.extraction.merge`
 #: enforces in code.
 EXTRACT_SYSTEM_PROMPT = """\
@@ -478,8 +544,8 @@ and is authoritative. Propose a value for a field only when that field is \
 currently `null`. If a document disagrees with a value that is already there, \
 do not propose a change -- say so in `notes` instead.
 
-**Cite everything.** Each proposal carries `source` (the exact document path \
-as given in that document's header), `confidence`, and `quote` -- a short \
+**Cite everything.** Each proposal carries `source` (the document's id, \
+exactly as given after `id:` in its header), `confidence`, and `quote` -- a short \
 verbatim excerpt that supports it. A proposal you cannot quote for does not \
 belong in the answer.
 
