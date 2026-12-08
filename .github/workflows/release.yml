@@ -31,10 +31,19 @@ jobs:
       # setup-uv publishes no major-version tag, only full versions.
       - uses: astral-sh/setup-uv@v10.3.0
 
-      # The Python version comes from .python-version.
-      - run: uv sync --locked
+      # The Python version comes from .python-version. --no-build: only
+      # prebuilt wheels. A package compiled on the runner links the runner's
+      # libraries, which can clash in the bundle (cryptography and OpenSSL on
+      # Intel Macs did); better to fail here than to ship that.
+      - run: uv sync --locked --no-build
 
       - run: uv run pyinstaller modboard.spec --noconfirm
+
+      # The bundle can build fine and still not start (a missing or clashing
+      # library): start its MCP server once, as Claude would.
+      - name: MCP smoke test
+        shell: bash
+        run: uv run python .github/scripts/mcp_smoke.py dist/modboard$([ "$RUNNER_OS" = Windows ] && echo .exe)
 
       # macOS ignores the spec's icon on a bare executable, but Finder shows a
       # custom icon stored in the file's resource fork.
