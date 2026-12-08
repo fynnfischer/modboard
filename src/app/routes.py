@@ -7,9 +7,10 @@ without a reload.
 
 Reads and writes are deliberately lopsided. Every read goes through
 ``view_model.dashboard`` and touches nothing but the database. The writes are
-storing the API key, starting a sync, marking an activity as done or not done
-and logging out, and all are POSTs, so no amount of link-following or prefetching can
-spend money or open a browser window.
+storing the API key, starting a sync, marking an activity as done or not done,
+logging out and registering the MCP server with Claude, and all are POSTs, so
+no amount of link-following or prefetching can spend money, open a browser
+window or change another app's config.
 """
 
 from __future__ import annotations
@@ -22,8 +23,10 @@ from flask import Blueprint, current_app, jsonify, render_template, request
 
 from ..config import ENV_API_KEY_VAR, SYNC_REBUILDS_FROM_SCRATCH
 from ..data_retention.session import MoodleSession
+from ..extraction.account import AccountProblem, check_account
 from ..extraction.screen import load_dotenv_once, resolve_api_key, store_api_key
 from ..logs import get_logger
+from ..mcp_server import connect
 from . import view_model
 
 #: Anthropic keys all start this way. Checked before storing so a typo is
@@ -158,13 +161,25 @@ def post_key():
         # The key itself is never logged, here or anywhere else.
         log.warning("POST /api/key rejected: not shaped like an Anthropic key")
         return jsonify({"error": "That does not look like an Anthropic key."}), 400
+    # Asked once now, so a mistyped or revoked key is caught on this screen
+    # rather than at the start of the next sync. A key without credits is a
+    # real key: it is stored, with a notice.
+    notice = None
+    try:
+        check_account(api_key)
+    except AccountProblem as problem:
+        if problem.kind == "api_key":
+            log.warning("POST /api/key rejected: Anthropic does not accept the key")
+            return jsonify({"error": "Anthropic does not accept this key. Check that it "
+                                     "was copied completely and is still active."}), 400
+        notice = problem.as_dict()["message"]
     try:
         store_api_key(api_key)
     except Exception as exc:
         log.exception("POST /api/key: the credential store refused the write")
         return jsonify({"error": f"Could not reach the credential store: {exc}"}), 500
     log.info("Anthropic API key stored in the credential store")
-    return jsonify(app_state())
+    return jsonify({**app_state(), "notice": notice})
 
 
 @bp.post("/api/courses/<int:course_id>/status")
@@ -230,3 +245,36 @@ def post_sync():
 def get_sync():
     """Return the current or most recent sync's progress."""
     return jsonify(_runner().state())
+
+
+# -- connecting AI apps ---------------------------------------------------
+
+
+@bp.get("/api/mcp")
+def get_mcp():
+    """Return whether Claude Desktop and Claude Code start this Modboard.
+
+    Also the raw ``mcpServers`` block and the ``claude mcp add`` line, for
+    other apps and for when the ``claude`` command cannot be found.
+    """
+    return jsonify(connect.status(_store().path))
+
+
+@bp.post("/api/mcp/connect")
+def post_mcp_connect():
+    """Register this Modboard's MCP server with the named apps.
+
+    Takes ``{"targets": ["desktop", "code"]}``; both when omitted. Each app's
+    result says what happened -- an app that is missing or whose config cannot
+    be read is reported, not an error of the request.
+    """
+    body = request.get_json(silent=True) or {}
+    targets = [t for t in body.get("targets") or ["desktop", "code"] if t in {"desktop", "code"}]
+    if not targets:
+        return jsonify({"error": "targets must name desktop and/or code."}), 400
+    result = connect.connect(targets, _store().path)
+    log.info(
+        "POST /api/mcp/connect %s: desktop %s, code %s",
+        targets, result["desktop"]["state"], result["code"]["state"],
+    )
+    return jsonify(result)

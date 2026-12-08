@@ -1,8 +1,8 @@
 """The sync, run in the background and reported stage by stage.
 
-The same five stages ``pipeline_test.py`` runs from a terminal, driven from a
-button instead and with their progress readable while they run. One job at a
-time: every stage rebuilds what the last one wrote, so two concurrent runs
+The same stages ``pipeline_test.py`` runs from a terminal, after a check that
+the Anthropic account can pay for them, driven from a button instead and with
+their progress readable while they run. One job at a time: every stage rebuilds what the last one wrote, so two concurrent runs
 would race over the database and the corpus.
 
 The browser login is the reason this is a thread rather than a request. Stage 1
@@ -33,10 +33,12 @@ from ..config import (
 from ..data_retention.corpus import UnstructuredHarvester
 from ..data_retention.document import CourseDocumentBuilder
 from ..data_retention.session import MoodleSession
+from ..extraction.account import SHORT, AccountProblem, check_account
 from ..extraction.documents import CorpusReader
 from ..extraction.extract import FieldExtractor
 from ..extraction.screen import DocumentScreener
 from ..logs import get_logger, message_sink
+from ..storage.index import SourceIndex
 from ..storage.sqlite import CourseStore
 
 log = get_logger("sync")
@@ -44,6 +46,7 @@ log = get_logger("sync")
 #: Stage keys and their labels, in the order they run. The frontend renders
 #: this list as the checklist on the loading screen.
 STAGES: tuple[tuple[str, str], ...] = (
+    ("account", "Checking your Anthropic account"),
     ("login", "Connecting to Moodle"),
     ("sync", "Fetching courses & activities"),
     ("harvest", "Downloading documents"),
@@ -53,7 +56,12 @@ STAGES: tuple[tuple[str, str], ...] = (
 
 #: Stages that call the Anthropic API and therefore cost money. Skipped when a
 #: sync is started with ``use_model=False``.
-MODEL_STAGES = frozenset({"screen", "extract"})
+MODEL_STAGES = frozenset({"account", "screen", "extract"})
+
+#: Added to an account problem's message, by where the sync stopped: before
+#: anything was touched, or after the database was rebuilt.
+_STOPPED_EARLY = " Nothing was downloaded or changed."
+_STOPPED_LATE = " Courses whose documents could not be read keep what the last sync found."
 
 
 class SyncJob:
@@ -84,6 +92,9 @@ class SyncJob:
         self.started_at = time.time()
         self.finished_at: float | None = None
         self.error: str | None = None
+        #: An account problem (empty balance, rejected key) as the frontend
+        #: shows it: ``kind``, ``message`` and the Console ``url`` to fix it.
+        self.problem: dict[str, Any] | None = None
         #: Monotonic start times, for the durations the log reports. ``time()``
         #: is what the UI shows; a clock change must not make a stage negative.
         self._monotonic_start = time.monotonic()
@@ -122,12 +133,26 @@ class SyncJob:
             self._stage(key).update(status="done", detail=detail)
         log.info("stage %s done in %.1fs -- %s", key, self._elapsed(key), detail or "no detail")
 
-    def fail(self, key: str, detail: str) -> None:
-        """Mark a stage as failed and record the run's error."""
+    def fail(self, key: str, detail: str, problem: AccountProblem | None = None) -> None:
+        """Mark a stage as failed and record the run's error.
+
+        With ``problem``, the stage shows its short form and the run carries
+        the message and the link to fix it.
+        """
         with self._lock:
+            if problem is not None:
+                self.problem = problem.as_dict()
+                self.problem["message"] += _STOPPED_EARLY if key == "account" else _STOPPED_LATE
+                detail = SHORT[problem.kind]
             self._stage(key).update(status="failed", detail=detail)
             self.error = f"{self._stage(key)['label']}: {detail}"
         log.error("stage %s failed after %.1fs -- %s", key, self._elapsed(key), detail)
+
+    def skip(self, key: str, detail: str) -> None:
+        """Mark a stage as not run, with the reason."""
+        with self._lock:
+            self._stage(key).update(status="skipped", detail=detail)
+        log.info("stage %s skipped -- %s", key, detail)
 
     def _elapsed(self, key: str) -> float:
         """Seconds since ``key`` began, or since the run did if it never began."""
@@ -144,6 +169,7 @@ class SyncJob:
             "running": self.finished_at is None and (running or done < len(counted)),
             "finished": self.finished_at is not None,
             "error": self.error,
+            "problem": self.problem,
             "percent": int(round(done / len(counted) * 100)) if counted else 100,
             "stages": stages,
             "started_at": self.started_at,
@@ -165,6 +191,8 @@ class SyncJob:
             "full rebuild" if self.full_rebuild else "new and changed only",
         )
         try:
+            if self.use_model and not self._check_account():
+                return
             session = self._login()
             if session is None:
                 return
@@ -175,7 +203,11 @@ class SyncJob:
             if corpus is None or not self.use_model:
                 return
             reader = CorpusReader(corpus)
-            if not self._screen(reader):
+            screened = self._screen(reader)
+            # Again after screening: images and scans have words now.
+            self._index(corpus)
+            if not screened:
+                self._restore(reader, store)
                 return
             self._extract(reader, store)
         except Exception as exc:  # the thread must never die silently
@@ -188,6 +220,21 @@ class SyncJob:
                 log.error("sync finished with an error after %.1fs: %s", elapsed, self.error)
             else:
                 log.info("sync finished in %.1fs", elapsed)
+
+    def _check_account(self) -> bool:
+        """Stage 0: can the Anthropic account pay for the model stages?
+
+        First, so an empty balance or a rejected key stops the sync before the
+        browser login, the downloads and the database rebuild.
+        """
+        self.begin("account")
+        try:
+            check_account()
+        except AccountProblem as problem:
+            self.fail("account", "", problem)
+            return False
+        self.finish("account", "Ready")
+        return True
 
     def _login(self) -> MoodleSession | None:
         """Stage 1: reuse the stored token, or open a browser for SSO."""
@@ -243,12 +290,30 @@ class SyncJob:
             self.fail("harvest", f"{type(exc).__name__}: {exc}")
             return None
         totals = manifest["totals"]
+        searchable = self._index(harvester.root)
         self.finish(
             "harvest",
             f"{totals['files_downloaded']} files · {totals['texts']} text items · "
-            f"{totals['new'] + totals['modified']} new or changed",
+            f"{totals['new'] + totals['modified']} new or changed"
+            + (f" · {searchable} searchable" if searchable is not None else ""),
         )
         return harvester.root
+
+    @staticmethod
+    def _index(corpus) -> int | None:
+        """Bring the search index up to date; return how many items have text.
+
+        Never fails the run: the index serves AI apps reading through MCP, and
+        a stale index is better than a sync that stops before extraction. The
+        next sync, or the MCP server itself, tries again.
+        """
+        try:
+            index = SourceIndex.for_corpus(corpus)
+            index.refresh()
+            return index.stats()["searchable"]
+        except Exception:
+            log.exception("refreshing the search index failed")
+            return None
 
     def _screen(self, reader: CorpusReader) -> bool:
         """Stage 4: decide which harvested documents describe the course rules."""
@@ -262,8 +327,9 @@ class SyncJob:
             self.fail("screen", f"{type(exc).__name__}: {exc}")
             return False
         totals = report["totals"]
-        if totals.get("aborted"):
-            self.fail("screen", str(totals["aborted"]))
+        if report.get("aborted"):
+            problem = AccountProblem(report["aborted_kind"]) if report.get("aborted_kind") else None
+            self.fail("screen", str(report["aborted"]), problem)
             return False
         log.info("screening totals: %s", totals)
         self.finish(
@@ -285,12 +351,38 @@ class SyncJob:
             return False
         totals = report["totals"]
         log.info("extraction totals: %s", totals)
-        self.finish(
-            "extract",
+        if report.get("aborted"):
+            problem = AccountProblem(report["aborted_kind"]) if report.get("aborted_kind") else None
+            self.fail("extract", str(report["aborted"]), problem)
+            return False
+        detail = (
             f"{totals['courses']} courses · {totals['applied']} additions · "
-            f"{totals['reused']} reused",
+            f"{totals['reused']} reused"
         )
+        if totals["restored"]:
+            detail += f" · {totals['restored']} kept from last sync"
+        if totals["errors"]:
+            detail += f" · {totals['errors']} failed, see the log"
+        self.finish("extract", detail)
         return True
+
+    def _restore(self, reader: CorpusReader, store: CourseStore) -> None:
+        """After a failed screening: put the last sync's extracted data back.
+
+        Stage 2 rebuilt every course from Moodle alone, so without this the
+        grading, on-site sessions and document-only deadlines would be gone.
+        """
+        try:
+            report = FieldExtractor(
+                reader, store, on_message=message_sink("sync.extract")
+            ).run(restore_only="screening did not finish")
+        except Exception:
+            log.exception("restoring the previous extraction failed")
+            self.skip("extract", "Not run")
+            return
+        restored = report["totals"]["restored"]
+        self.skip("extract", f"Kept the last sync's results for {restored} courses"
+                  if restored else "Not run")
 
 
 class SyncRunner:
@@ -350,6 +442,7 @@ class SyncRunner:
                 "running": False,
                 "finished": False,
                 "error": None,
+                "problem": None,
                 "percent": 0,
                 "stages": [
                     {"key": key, "label": label, "status": "pending", "detail": ""}

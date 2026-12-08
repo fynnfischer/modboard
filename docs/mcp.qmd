@@ -1,0 +1,161 @@
+---
+title: "Use with your AI"
+subtitle: "An MCP server that lets Claude and other AI apps read your courses"
+---
+
+Modboard can answer questions inside the AI app you already use. Ask Claude
+*"what's due next week?"*, *"how is the OSI module graded?"* or *"what did the
+lecturer say about permitted materials in the exam?"*, and it looks the
+answer up in what Modboard pulled from Moodle: deadlines, grading, mandatory
+on-site sessions, and **every page, PDF, notebook, slide deck, spreadsheet,
+archive and image** of your starred courses.
+
+It works through the [Model Context Protocol](https://modelcontextprotocol.io)
+(MCP). The AI app starts `modboard mcp` itself, in the background, and talks
+to it over stdin/stdout:
+
+- **The dashboard does not need to be running.** The server reads what the
+  last sync stored and nothing else.
+- **Nothing leaves your machine.** No port is opened, no data is uploaded.
+  What the AI reads is sent to the AI provider as part of your chat, as with
+  anything else you paste in.
+- **Read-only.** Every tool only reads; the Moodle token is never touched.
+- **Only as fresh as the last sync.** Every answer carries `as_of.synced_at`,
+  and the AI is told to mention it when the data is days old.
+
+```{mermaid}
+flowchart LR
+  AI["AI app<br/><i>Claude Desktop, Claude Code, Cursor…</i>"] <-->|"stdio"| S["modboard mcp"]
+  S --> DB[("moodle.sqlite<br/><i>deadlines, grading</i>")]
+  S --> IX[("corpus/index.sqlite<br/><i>full-text search</i>")]
+  S --> F["corpus/<br/><i>original files</i>"]
+```
+
+## Setup
+
+Run a sync in the dashboard first; the server answers from its results.
+
+**From the dashboard.** Open *Settings → Connect to Claude*. The screen shows
+whether Claude Desktop and Claude Code start this Modboard, and **Connect**
+registers it with every app that is installed and not yet connected:
+
+- **Claude Desktop.** Modboard edits `claude_desktop_config.json` itself (on
+  macOS in `~/Library/Application Support/Claude/`, on Windows in
+  `%APPDATA%\Claude\`): it keeps a copy as `…json.modboard-backup`, adds or
+  updates only the `modboard` entry, and replaces the file in one step, so
+  your other servers and settings stay as they were. A file that is not valid
+  JSON is left alone and reported. Quit and reopen Claude Desktop once: it
+  reads the file only at startup.
+- **Claude Code.** Its config file also holds Claude Code's own state, so
+  Modboard does not edit it; it runs `claude mcp add --scope user …` instead.
+  When the `claude` command cannot be found, the screen shows that line to run
+  in a terminal. New sessions pick it up; a running one needs a restart.
+
+A Modboard that was moved or updated to another folder shows *Update needed*;
+connecting again points both apps at the new place. On macOS, start Modboard
+from its final folder (not straight out of Downloads), or macOS runs it from
+a temporary copy whose path does not last --- the screen warns when it does.
+
+**From a terminal.** The same entry, to paste by hand:
+
+```sh
+modboard mcp-config                 # packaged build
+uv run python app.py mcp-config     # from source
+```
+
+It prints the `mcpServers` block for `claude_desktop_config.json` and the
+`claude mcp add` line, with absolute paths: AI apps start servers with a
+minimal `PATH` and an arbitrary working directory, so the entry never relies
+on either.
+
+```json
+{
+  "mcpServers": {
+    "modboard": {
+      "command": "/Applications/modboard",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Other MCP apps** (Cursor, VS Code, LM Studio, …) take the same command and
+arguments in their own MCP settings; the dashboard's screen shows them too.
+
+::: {.callout-note appearance="simple"}
+**ChatGPT** connects only to MCP servers reachable over HTTPS, not to a local
+process. Exposing your course data on a public URL is a decision with privacy
+consequences, so Modboard does not offer it.
+:::
+
+## Tools
+
+| Tool | Answers |
+|---|---|
+| `list_courses` | Courses, lecturers, credits, term, next open deadline, document count, sync time |
+| `get_course` | Grading components with weights and the activities under each, activities in no component, on-site sessions, notes about contradictions, documents about how the course is run |
+| `upcoming_deadlines` | Deadlines and on-site sessions in the next *n* days, soonest first, plus open deadlines that passed in the last 30 days |
+| `search_course_material` | Full-text search over everything harvested; snippets with a `source_id` and `match_offset` |
+| `list_documents` | Everything harvested from one course, with section, format and why an item holds no text |
+| `read_document` | A document's full text, in windows (`offset`, `next_offset`) |
+| `view_document` | An image, or PDF pages rendered as images, for tables, schedules and scans |
+
+A `course` argument accepts the shortname (`DS.OSI HS26`), its code, the
+course id or part of the name; an ambiguous one is answered with the
+candidates. Matching prefers word starts, so `DS` names the DS courses and not
+every course whose name contains "Metho**ds**".
+
+Every fact that a model read out of a document, rather than Moodle reporting
+it, comes with `provenance`: `origin: "extracted"`, the `confidence`, and the
+`source_id` and `source_name` of the document. The AI can open that document
+with `read_document` to check it.
+
+### Search
+
+`search_course_material` runs in tiers, each filling what the one before left:
+
+1. every word, exactly;
+2. every word or a longer form of it (`exam` → `exams`, `Prüfung` →
+   `Prüfungen`; words of four letters or more);
+3. any of the words.
+
+Accents and case are ignored, and a `"quoted phrase"` must appear as written.
+Titles, module and section names weigh four times as much as body text.
+Courses mix German and English; the server instructions tell the AI to try
+both when a search finds little.
+
+## What is searchable
+
+Everything the harvest stored gets one row in `corpus/index.sqlite`, whether
+or not it holds text --- an item without text says why, so the AI can still
+say *"there is a file `fuel.RData` in week 3"*.
+
+| Item | Text comes from |
+|---|---|
+| Pages, labels, intros, section summaries, blocks, forum threads | The HTML, reduced to visible text |
+| PDFs with a text layer | PyMuPDF, every page (pages separated by `\f`) |
+| Notebooks | Markdown and code cells |
+| `.docx`, `.pptx`, `.xlsx`, `.odt/.odp/.ods` | The XML inside the ZIP, standard library only |
+| `.zip` | The member list, plus the text of members in a text format |
+| HTML, Markdown, CSV, JSON, code | As written |
+| Images and scanned PDFs | Pass 1's **transcript** (see [Extraction](extraction.qmd#pass-1-screening)) |
+| Links | Title, URL and description |
+| CSS/JS, fonts, binary data, video | Nothing --- listed with the reason |
+
+On the author's five courses: 301 items, 238 with text before any
+transcripts, the remaining 30 images waiting for their first transcription.
+
+The index is updated **incrementally**: an item is re-read only when what its
+text is made from changed (its `sha256`, or its transcript). The sync
+refreshes it after the harvest and again after screening; the MCP server also
+refreshes it before answering when `manifest.json` or `screening.json` is
+newer than the last refresh, which covers a corpus from an older version.
+
+## Logs
+
+The server logs to `logs/mcp/` in the data directory, separate from the
+dashboard's logs: an AI app may start it many times a day, and those sessions
+must not push the dashboard's out of the kept window. Warnings also go to
+stderr, which AI apps show as the server's log. stdout belongs to the
+protocol; the MCP SDK points it at stderr while serving, so a stray `print`
+cannot corrupt a message.

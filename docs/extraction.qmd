@@ -96,9 +96,18 @@ blocks, or records why it cannot. Three readable shapes:
 
 | Medium | Source | Block type |
 |---|---|---|
-| `text` | HTML stripped to visible words, plus `.md`/`.txt`/`.csv`/`.ipynb`/code | `text` |
+| `text` | HTML stripped to visible words, `.md`/`.txt`/`.csv`/`.ipynb`/code, Office and OpenDocument files, the text members of `.zip` archives | `text` |
 | `image` | PNG/JPEG/GIF/WebP, base64 | `image` |
 | `pdf` | The PDF's own bytes | `document` |
+
+Which reader a file gets is decided once, in `extraction/text.py`, which the
+search index uses too. It asks, in order: the original filename the manifest
+kept, the stored name, Moodle's `mimetype`, and the file's first bytes. Moodle
+localises some mimetypes --- a notebook arrives as `"Unformatierte
+Textdatei"` --- and a long name could lose its extension, so the filename and
+the bytes are the better witnesses. `.docx`, `.pptx` and `.xlsx` are ZIPs of
+XML and are read with the standard library; only the pre-2007 binary formats
+(`.doc`, `.ppt`, `.xls`) still need conversion.
 
 A PDF takes the **text** route when it has a real text layer, and the far more
 expensive **pdf** route only when extraction yields under
@@ -110,7 +119,7 @@ Unreadable files are returned *with a reason*, never dropped:
 | Reason | Meaning |
 |---|---|
 | `inert format (.css)` | Cannot carry course information → verdict `False`, free |
-| `needs conversion (.docx)` | Could carry it, cannot be opened yet → verdict `None` |
+| `needs conversion (.doc)` | Could carry it, cannot be opened yet → verdict `None` |
 | `unhandled format (…)` | Unknown extension → verdict `None` |
 | `no extractable text` | Opened, empty |
 
@@ -139,7 +148,14 @@ flowchart LR
   `final_exam`. A document matching none is dropped.
 - **Output** `relevant` (tri-state), `categories[]`, `reason`, `evidence` --- a
   verbatim quote --- plus `decided_by` (`model` / `format-rule` / `unreadable` /
-  `skipped` / `error`).
+  `skipped` / `error`) and the document's `source_id`.
+- **Transcripts.** An image or scanned PDF is also *transcribed* in the same
+  call (`TRANSCRIBING_VERDICT_SCHEMA`, `SCREEN_TRANSCRIBE_MAX_TOKENS = 8192`):
+  its words exist nowhere else as text, and the [search index](mcp.qmd) takes
+  them from `screening.json`. The transcript is asked for whatever the
+  verdict, because search covers every document, not only relevant ones. A
+  cached verdict for such a document without a transcript is not reused, so
+  the first sync after the upgrade transcribes each image once.
 
 The prompt's instruction that does the most work is the distinction between
 material a course is *about* and material about how it is *run*: lecture slides
@@ -148,11 +164,29 @@ week-by-week table with point values is `True`. It also says to judge content
 over filename, and to answer `True` when in doubt --- pass 2 filters again, and a
 missed grading rule cannot be recovered.
 
-**Early abort.** A screen is hundreds of requests, so a 400 matching
-`FATAL_ERROR_MARKERS` (exhausted balance, invalid key, auth or permission error)
-sets a `threading.Event` that stops the remaining work. Discovering an empty
-balance on request 1 and stopping is the difference between one error and
-hundreds.
+**Early abort.** A screen is hundreds of requests, so an error matching
+`FATAL_ERROR_MARKERS` in `extraction/account.py` (exhausted balance, invalid
+key, auth or permission error) sets a `threading.Event` that stops the
+remaining work. Discovering an empty balance on request 1 and stopping is the
+difference between one error and hundreds. Pass 2 stops the same way.
+
+**Account problems.** Those two failures are also checked *before* a sync
+touches anything: its first stage, *Checking your Anthropic account*, sends
+one word to the screening model with `max_tokens=1`. An empty balance or a
+rejected key stops the sync there, before the Moodle login, the downloads and
+the database rebuild; network errors, rate limits and overload let it go on.
+The sync state then carries a `problem` (`kind` `credits` or `api_key`, a
+plain message and the Console link), and the frontend shows *Out of Anthropic
+credits* with **Add credits**, or *API key not accepted* with **Enter a new
+key**, instead of the API's raw error. Saving a key in Settings runs the same
+check, so a mistyped or revoked key is refused on that screen.
+
+A balance can still run out mid-sync, after stage 2 rebuilt every course from
+Moodle alone. So that the extracted grading does not vanish with it, a course
+whose pass-2 call failed --- or that pass 2 never reached because screening
+stopped --- gets its **previous proposal merged again** (`restored` in
+`extraction.json`). The row keeps the previous input fingerprint, so the next
+sync asks the model again.
 
 `estimate()` counts the input tokens a full run would send via
 `messages.count_tokens`, without sending it.
@@ -195,14 +229,17 @@ answered before it reads anything:
 | `mandatory_onsite[]` | `mandatory_onsite[]` | `date` (`YYYY-MM-DD`), `time`, name, description |
 | `new_activities[]` | `quizzes`/`assignments`/`workshops`/`lessons` | Assessments described in prose but absent from the record |
 | `enrichments[]` | An existing activity, by `cmid` | Only `ENRICHABLE_FIELDS`, only where `null` |
-| `notes` | the report | Contradictions and rules that fit no field |
+| `notes` | the report and the document's `notes` | Contradictions and rules that fit no field |
 
 `grading[].type` is a closed enum: `exam`, `assignment`, `quiz`, `project`,
 `presentation`, `participation`, `other`.
 
-**Every entry carries provenance** --- `source` (the document path as given in
-its header), `confidence` (`high`/`medium`/`low`), and `quote`, a verbatim
-excerpt. The prompt is blunt about it: *a proposal you cannot quote for does not
+**Every entry carries provenance** --- `source` (the document's
+[`source_id`](data-sources.qmd#source-ids) as given in its header),
+`confidence` (`high`/`medium`/`low`), and `quote`, a verbatim excerpt. After
+the merge each cited entry also gets a `source_name` (the file or module name)
+for the dashboard's tooltip; an entry from a proposal made before source ids,
+which cites a stored path, is rewritten to the id there. The prompt is blunt about it: *a proposal you cannot quote for does not
 belong in the answer*. Provenance is what makes a weight checkable without
 re-reading the PDF, and the frontend surfaces anything below `high` as a
 "check this" badge.
@@ -270,6 +307,14 @@ Guarantees, enforced in code rather than in the prompt:
   API asserted.
 - Enriched fields record their own provenance under `extracted_fields`, so
   per-field origin survives on an otherwise API-sourced activity.
+- Every extracted deadline gets a `due_at`, derived from `due_date` and
+  `due_time` in Europe/Zurich, 23:59 when no time is stated
+  (`EXTRACTED_DEFAULT_DUE_TIME`). Without it the activities view and every
+  date filter would skip the row. An enrichment that fills `due_date` on an API
+  activity derives a missing `due_at` the same way; an API `due_at` is never
+  touched.
+- The proposal's `notes` are stored as the document's `notes`, and a course
+  is saved even when its notes are all the pass produced.
 - Nothing is removed. There is no code path that deletes.
 - `_coerce` returns `None` to reject a badly typed value: a wrong-typed field is
   worse than a missing one, since consumers rely on the stored format without

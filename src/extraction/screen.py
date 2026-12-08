@@ -17,6 +17,11 @@ spots.
 A model verdict is cached by the document's ``sha256``: when the previous
 report holds one for the same course and the same content, it is reused
 rather than paid for again, so a sync only screens what Moodle changed.
+
+Images and scanned PDFs are also *transcribed* in the same call: their words
+exist nowhere else as text, and the search index takes them from this report.
+An older verdict for such a document without a transcript is not reused, so
+the first run after an upgrade transcribes each of them once.
 """
 
 from __future__ import annotations
@@ -41,11 +46,14 @@ from ..config import (
     SCREEN_MODEL,
     SCREEN_SYSTEM_PROMPT,
     SCREEN_TIMEOUT,
+    SCREEN_TRANSCRIBE_INSTRUCTION,
+    SCREEN_TRANSCRIBE_MAX_TOKENS,
     SCREEN_WORKERS,
     SCREENING_FILENAME,
     SCREENING_SCHEMA_VERSION,
 )
 from ..logs import echo, get_logger
+from .account import classify
 from .documents import CorpusReader, ReadableDocument
 
 log = get_logger("screen")
@@ -77,6 +85,22 @@ VERDICT_SCHEMA: dict[str, Any] = {
     "required": ["relevant", "categories", "reason", "evidence"],
     "additionalProperties": False,
 }
+
+#: The same verdict plus the document's text, for images and scanned PDFs.
+TRANSCRIBING_VERDICT_SCHEMA: dict[str, Any] = {
+    **VERDICT_SCHEMA,
+    "properties": {
+        **VERDICT_SCHEMA["properties"],
+        "transcript": {
+            "type": "string",
+            "description": "All legible text in the document, in reading order.",
+        },
+    },
+    "required": [*VERDICT_SCHEMA["required"], "transcript"],
+}
+
+#: Media with no text of their own: the model reads them as pictures.
+VISUAL_MEDIA = frozenset({"image", "pdf"})
 
 
 # ----------------------------------------------------------------------
@@ -124,21 +148,15 @@ def store_api_key(api_key: str) -> None:
 # ----------------------------------------------------------------------
 
 
-#: Substrings of a 400 that mean *every* remaining call will fail the same
-#: way. A screen is hundreds of requests; discovering an exhausted balance on
-#: request 1 and stopping is the difference between one error and hundreds.
-FATAL_ERROR_MARKERS = (
-    "credit balance is too low",
-    "invalid x-api-key",
-    "authentication_error",
-    "permission_error",
-)
+def is_fatal(error: Any) -> bool:
+    """True when retrying, or trying the next document, cannot help.
 
-
-def is_fatal(message: str) -> bool:
-    """True when retrying, or trying the next document, cannot help."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in FATAL_ERROR_MARKERS)
+    A screen is hundreds of requests; discovering an exhausted balance on
+    request 1 and stopping is the difference between one error and hundreds.
+    The markers live in :mod:`.account`, which the sync's first stage and
+    pass 2 share.
+    """
+    return classify(error) is not None
 
 
 @dataclass
@@ -167,6 +185,10 @@ class Verdict:
     sha256: str | None = None
     #: True when this verdict was carried over from the previous report.
     reused: bool = False
+    #: The stable name later passes cite this document by.
+    source_id: str | None = None
+    #: The words in an image or scanned PDF, as the model read them.
+    transcript: str | None = None
 
 
 class DocumentScreener:
@@ -199,6 +221,8 @@ class DocumentScreener:
         #: Set when a call fails in a way the next call cannot survive.
         self._abort = threading.Event()
         self._abort_reason = ""
+        #: ``"credits"`` or ``"api_key"`` once a fatal error stopped the pass.
+        self._abort_kind: str | None = None
         self.client = anthropic.Anthropic(
             api_key=resolve_api_key(), max_retries=max_retries, timeout=SCREEN_TIMEOUT
         )
@@ -242,7 +266,8 @@ class DocumentScreener:
             for course_id, doc in skipped:
                 decided.append(
                     Verdict(
-                        stored_path=doc.stored_path, course_id=course_id, name=doc.name,
+                        stored_path=doc.stored_path, source_id=doc.source_id,
+                        course_id=course_id, name=doc.name,
                         origin=doc.origin, medium=doc.medium, relevant=None,
                         reason="not screened: --limit reached", decided_by="skipped",
                         truncated=doc.truncated, sha256=doc.meta.get("sha256"),
@@ -363,13 +388,17 @@ class DocumentScreener:
         previous = cached.get((course_id, sha256)) if sha256 else None
         if previous is None:
             return None
+        if doc.medium in VISUAL_MEDIA and previous.get("transcript") is None:
+            return None  # screened before transcripts existed: once more
         return Verdict(
-            stored_path=doc.stored_path, course_id=course_id, name=doc.name,
+            stored_path=doc.stored_path, source_id=doc.source_id,
+            course_id=course_id, name=doc.name,
             origin=doc.origin, medium=doc.medium, relevant=previous.get("relevant"),
             categories=list(previous.get("categories") or []),
             reason=str(previous.get("reason") or ""),
             evidence=str(previous.get("evidence") or ""),
             decided_by="model", truncated=doc.truncated, sha256=sha256, reused=True,
+            transcript=previous.get("transcript"),
         )
 
     def _decide_without_model(
@@ -380,7 +409,8 @@ class DocumentScreener:
             return None
         reason = doc.unreadable or "unreadable"
         base = dict(
-            stored_path=doc.stored_path, course_id=course_id, name=doc.name,
+            stored_path=doc.stored_path, source_id=doc.source_id,
+            course_id=course_id, name=doc.name,
             origin=doc.origin, medium=doc.medium, reason=reason,
             truncated=doc.truncated, sha256=doc.meta.get("sha256"),
         )
@@ -418,25 +448,31 @@ class DocumentScreener:
     def _screen_one(self, course_id: int, doc: ReadableDocument) -> Verdict:
         """Screen one document and return its verdict."""
         base = dict(
-            stored_path=doc.stored_path, course_id=course_id, name=doc.name,
+            stored_path=doc.stored_path, source_id=doc.source_id,
+            course_id=course_id, name=doc.name,
             origin=doc.origin, medium=doc.medium, truncated=doc.truncated,
             sha256=doc.meta.get("sha256"),
         )
         if self._abort.is_set():
             return Verdict(relevant=None, reason=f"aborted: {self._abort_reason}",
                            decided_by="error", **base)
+        visual = doc.medium in VISUAL_MEDIA
         try:
             response = self.client.messages.create(
                 model=self.model,
-                max_tokens=SCREEN_MAX_TOKENS,
+                max_tokens=SCREEN_TRANSCRIBE_MAX_TOKENS if visual else SCREEN_MAX_TOKENS,
                 system=SCREEN_SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": self._user_content(doc)}],
-                output_config={"format": {"type": "json_schema", "schema": VERDICT_SCHEMA}},
+                output_config={"format": {
+                    "type": "json_schema",
+                    "schema": TRANSCRIBING_VERDICT_SCHEMA if visual else VERDICT_SCHEMA,
+                }},
             )
         except self._anthropic.APIStatusError as exc:
             reason = f"API error {exc.status_code}: {exc.message}"
-            if is_fatal(reason):
+            if is_fatal(exc):
                 self._abort_reason = exc.message
+                self._abort_kind = classify(exc)
                 self._abort.set()
                 log.error("fatal API error, aborting the pass: %s", exc.message)
             else:
@@ -449,6 +485,10 @@ class DocumentScreener:
 
         if response.stop_reason == "refusal":
             return Verdict(relevant=None, reason="model declined to answer",
+                           decided_by="error", **base)
+        if response.stop_reason == "max_tokens":
+            # A cut-off answer is cut-off JSON; say why rather than "unparseable".
+            return Verdict(relevant=None, reason="answer hit max_tokens",
                            decided_by="error", **base)
 
         try:
@@ -467,6 +507,7 @@ class DocumentScreener:
             decided_by="model",
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
+            transcript=str(payload.get("transcript") or "").strip() if visual else None,
             **base,
         )
 
@@ -476,8 +517,13 @@ class DocumentScreener:
         For an image or scanned PDF the attachment leads, as the API recommends.
         """
         header = {"type": "text", "text": f"Document metadata -- {doc.describe()}"}
-        if doc.medium in {"image", "pdf"}:
-            return [*doc.blocks, header, {"type": "text", "text": "Screen this document."}]
+        if doc.medium in VISUAL_MEDIA:
+            return [
+                *doc.blocks,
+                header,
+                {"type": "text", "text": SCREEN_TRANSCRIBE_INSTRUCTION},
+                {"type": "text", "text": "Screen this document."},
+            ]
         return [header, *doc.blocks, {"type": "text", "text": "Screen this document."}]
 
     # -- reporting ---------------------------------------------------------
@@ -518,6 +564,7 @@ class DocumentScreener:
                 "output_tokens": sum(v.output_tokens or 0 for v in verdicts),
             },
             "aborted": self._abort_reason or None,
+            "aborted_kind": self._abort_kind,
             "by_course": by_course,
             "verdicts": rows,
         }

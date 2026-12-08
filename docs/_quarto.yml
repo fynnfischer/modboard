@@ -19,6 +19,8 @@ website:
         text: Extraction
       - href: database.qmd
         text: Database
+      - href: mcp.qmd
+        text: Use with your AI
       - href: logging.qmd
         text: Logging
       - href: releasing.qmd

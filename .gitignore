@@ -21,3 +21,5 @@ expertimentation.ipynb
 
 build/
 dist/
+
+.claude/

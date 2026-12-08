@@ -4,12 +4,18 @@
 
 <h3 align="center">All Your Assignements at One Glance</h3>
 
+<p align="center">…and an MCP server, so your AI can read your Moodle courses too</p>
+
 <p align="center">Currently supports <code>moodle.zhaw.ch</code></p>
 
 <p align="center"><a href="https://fynnfischer.github.io/modboard/">Documentation</a></p>
 
 ## What it is
 A read only application that pulls data from all starred moodle courses and extracts assignements, on site lectures and final grade info so that you have all the important info in one place. 
+
+It also acts as an MCP server between your AI and Moodle: Claude (or any
+other MCP app) can look up your deadlines, grading and course material
+directly. See [Use with your AI](#use-with-your-ai).
 
 ### Extraction Pipeline
 1. Pulls all relational data like quizzes.
@@ -91,11 +97,31 @@ pulled, harvested and read. Subsequent runs reuse the stored token.
 | `--log-dir` | `logs/` | One file per start, 20 kept |
 
 
+## Use with your AI
+
+Ask Claude (or another MCP app) about your courses: deadlines, grading,
+attendance, and anything in the course pages, PDFs, notebooks and slides.
+After a sync, open *Settings → Connect to Claude* in the dashboard and press
+**Connect**: it sets up Claude Desktop and Claude Code for you. Then restart
+Claude Desktop once.
+
+For other apps, or to do it by hand, print the config for your machine:
+
+```sh
+modboard mcp-config                # packaged build
+uv run python app.py mcp-config    # from source
+```
+
+The AI app starts `modboard mcp` itself, so the dashboard does not need to be
+running and nothing is exposed on the network. See
+[Use with your AI](https://fynnfischer.github.io/modboard/mcp.html).
+
 ## Notes
 
 - Read-only: the client refuses any web-service function outside the allowlist
   in `src/config.py`.
-- A sync rebuilds the database and `corpus/` from scratch.
+- A sync rebuilds the database and updates `corpus/` in place: only new and
+  changed files are downloaded, screened and read again.
 - Model passes cost tokens — see `SCREEN_MODEL` and `EXTRACT_MODEL` in
   `src/config.py`.
 

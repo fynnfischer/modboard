@@ -196,10 +196,14 @@ corpus/
     files/0008_osi-logistics-hs26-ds.pdf
 ```
 
+`index.sqlite` beside them is the search index over all of it; see
+[Use with your AI](mcp.qmd#what-is-searchable).
+
 The manifest is the index everything downstream reads. A `texts[]` entry:
 
 ```json
 {
+  "source_id": "t31803-module-intro-2134191",
   "kind": "module-intro",
   "name": "Gedrucktes Lehrbuch (vdf)",
   "stored_path": "31803-ds-osi-hs26/text/0001_module-intro_gedrucktes-lehrbuch-vdf.html",
@@ -218,9 +222,28 @@ The manifest is the index everything downstream reads. A `texts[]` entry:
 ```
 
 A `files[]` entry adds `fileurl`, `mimetype`, `filesize`, `timemodified`,
-`source`, and either `stored_path` + `bytes` or a `skipped` reason.
-`stored_path` is the **stable id** for a document --- pass 1 and pass 2 both
-address documents by it.
+`source`, and either `stored_path` + `bytes` or a `skipped` reason. The
+stored name keeps the original extension whole, however long the name: every
+reader after the harvest routes a file by it.
+
+### Source ids
+
+`source_id` is the **stable id** for an item: what pass 2 cites, what the
+search index is keyed by, and what an AI app passes to `read_document`. It
+names *which item* it is; `sha256` says *which version*, and `stored_path`
+only *where it is stored now*.
+
+| Item | Id | Anchored on |
+|---|---|---|
+| text | `t{course}-{kind}-{anchor}` | forum discussion, module (`cmid`), section or block --- whichever it came from |
+| file | `f{course}-{hash}` | the `fileurl` without its revision segment and query string |
+| link | `l{course}-{hash}` | its module and URL |
+
+The id survives what a path does not: an edited file gets a new running
+number on disk, and a re-uploaded one a new `fileurl` revision, but both keep
+their id. Two items of one course that land on the same id get `-2`, `-3` in
+harvest order, which is the same on every run. A manifest from before ids
+(corpus schema 2) is given them when it is read, by the same rules.
 
 Every stored item also carries `sha256` (of its bytes on disk), `retrieved_at`
 (when those bytes were fetched or written, carried over while they are reused)

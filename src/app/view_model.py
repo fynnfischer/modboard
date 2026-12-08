@@ -231,6 +231,7 @@ def _activity_view(
         "origin": item.get("origin") or "moodle",
         "confidence": item.get("confidence"),
         "source": item.get("source"),
+        "source_name": item.get("source_name"),
         "description": item.get("description") or "",
         # Moodle's own gradebook flag. Overridden below by the matched
         # component's weight, which is the better answer when there is one.
@@ -340,6 +341,7 @@ def _component_view(entry: dict[str, Any]) -> dict[str, Any]:
         "weight": entry.get("weight_percent"),
         "rule": entry.get("description") or "",
         "source": entry.get("source"),
+        "source_name": entry.get("source_name"),
         "confidence": entry.get("confidence"),
         "origin": entry.get("origin") or "moodle",
         "items": [],
@@ -354,7 +356,10 @@ def _onsite_view(entry: dict[str, Any]) -> dict[str, Any]:
         "name": entry.get("name") or "(unnamed)",
         "description": entry.get("description") or "",
         "source": entry.get("source"),
+        "source_name": entry.get("source_name"),
         "confidence": entry.get("confidence"),
+        # Only pass 2 writes on-site sessions; older records lack the marker.
+        "origin": entry.get("origin") or "extracted",
     }
 
 
@@ -442,10 +447,12 @@ def course_view(
         "handed_in_percent": handed_in,
         "fetched_at": document.get("fetched_at"),
         "extracted_at": (document.get("sync") or {}).get("extracted_at"),
-        # Fields the design asks for that no document records. Sent as nulls on
-        # purpose: the frontend hides the block rather than inventing a value.
+        # What pass 2 noticed but could not put in a field: contradictions
+        # between documents, rules with no slot. Null when it noticed nothing.
+        "notes": document.get("notes") or None,
+        # A field the design asks for that no document records. Sent as null
+        # on purpose: the frontend hides the block rather than inventing one.
         "pass_rule": None,
-        "notes": None,
     }
 
 

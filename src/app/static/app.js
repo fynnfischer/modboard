@@ -24,7 +24,7 @@ const TYPES = {
 
 /* ---------------- state ---------------- */
 const S = {
-  screen: 'loading',   // loading | apikey | start | syncmode | settings | signedout | pulling | overview | course
+  screen: 'loading',   // loading | apikey | start | syncmode | settings | ai | signedout | pulling | overview | course
   courseId: null,
   apiKey: '',
   keyError: '',
@@ -35,6 +35,9 @@ const S = {
   syncFrom: 'overview', // the screen to go back to from the sync-mode screen
   settingsFrom: 'overview', // the screen to go back to from the settings menu
   pollTimer: null,
+  ai: null,           // GET /api/mcp -- whether Claude Desktop and Claude Code start Modboard
+  aiBusy: false,      // a connect request is in flight
+  copied: '',         // id of the code box whose text was just copied
   openDesc: {},       // descKey -> true, for rows showing their description
   openBuckets: {}     // overview column title -> true, for columns showing every card
 };
@@ -130,7 +133,8 @@ const gradedFlag = (it) => {
    returning it, and on anything it was unsure about. */
 function provenance(entry) {
   if (!entry) return '';
-  const title = entry.source ? `Read from ${entry.source}` : '';
+  const from = entry.source_name || entry.source;
+  const title = from ? `Read from ${from}` : '';
   if (entry.confidence && entry.confidence == 'low') {
     return `<span class="tag warn" title="${esc(title)} (${esc(entry.confidence)} confidence)">Low Confidence Check this</span>`;
   }
@@ -175,6 +179,7 @@ const I = {
   cross: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
   logout: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5M5 12h11"/></svg>',
   chevron: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg>',
+  spark: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>',
   gear: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>'
 };
 const brand = (size) => `<div class="brand"><div class="brand-mark">${I.logo}</div><div class="brand-name" style="${size ? 'font-size:' + size + 'px' : ''}">Modboard</div></div>`;
@@ -186,8 +191,9 @@ async function saveKey() {
   try {
     const state = await post('/api/key', { api_key: S.apiKey.trim() });
     // The server picks: a first run goes on to get started, a changed key
-    // goes back to the dashboard.
-    set({ keyError: '', apiKey: '', screen: state.screen });
+    // goes back to the dashboard. A notice is a key that works but has no
+    // credits, shown on the screen it lands on.
+    set({ keyError: '', apiKey: '', screen: state.screen, error: state.notice || '' });
   } catch (exc) {
     set({ keyError: exc.message });
   }
@@ -304,6 +310,9 @@ function screenSettings() {
       <h1 style="margin:0;font-size:34px;font-weight:500;letter-spacing:-0.025em;line-height:1.1">Settings</h1>
     </div>
     <div style="display:flex;flex-direction:column;gap:10px">
+      ${item(I.spark, 'Connect to Claude',
+        'Ask Claude Desktop or Claude Code about your deadlines, grading and course material.',
+        'openAi()')}
       ${item(I.key, 'Change Anthropic API key',
         'Replace the key Modboard uses to read your course documents.',
         "set({screen:'apikey',apiKey:'',keyError:''})")}
@@ -315,6 +324,96 @@ function screenSettings() {
     ${S.error ? `<div class="alert">${esc(S.error)}</div>` : ''}
     <div style="display:flex;justify-content:flex-end">
       <button class="btn-ghost" onclick="set({screen:S.settingsFrom,error:''})">${I.back} Back</button>
+    </div>
+  </div></div>`;
+}
+
+/* ---- connecting Claude: the MCP server ---- */
+async function openAi() {
+  set({ screen: 'ai', ai: null, error: '', copied: '' });
+  try { set({ ai: await api('/api/mcp') }); } catch (exc) { set({ error: exc.message }); }
+}
+
+/* Connects every app that is there and not yet connected to this Modboard.
+   The answer is both apps' status afterwards, so the screen redraws from it. */
+async function connectAi() {
+  const targets = ['desktop', 'code'].filter((t) => S.ai && AI_CONNECTABLE.has(S.ai[t].state));
+  set({ aiBusy: true, error: '' });
+  try {
+    set({ ai: await post('/api/mcp/connect', { targets }), aiBusy: false });
+  } catch (exc) {
+    set({ error: exc.message, aiBusy: false });
+  }
+}
+
+async function copyText(id) {
+  const box = document.getElementById(id);
+  if (!box) return;
+  try { await navigator.clipboard.writeText(box.textContent); set({ copied: id }); }
+  catch (exc) { set({ error: 'Copying failed -- select the text and copy it by hand.' }); }
+}
+
+const AI_CONNECTABLE = new Set(['not_connected', 'outdated']);
+const AI_TAGS = {
+  connected: ['ok', 'Connected'], not_connected: ['info', 'Not connected'],
+  outdated: ['warn', 'Update needed'], not_installed: ['info', 'Not installed'],
+  not_found: ['info', 'Not found'], unsupported: ['info', 'Not available'],
+  unreadable: ['warn', 'Config unreadable'], error: ['warn', 'Failed']
+};
+
+function codeBox(id, text) {
+  return `<div style="display:flex;flex-direction:column;gap:6px">
+    <pre class="code-box" id="${id}">${esc(text)}</pre>
+    <div style="display:flex;justify-content:flex-end"><button class="btn-ghost" style="min-height:34px;font-size:13px" onclick="copyText('${id}')">
+      ${S.copied === id ? I.tick + ' Copied' : 'Copy'}</button></div></div>`;
+}
+
+function aiRow(title, status, extra) {
+  const [kind, label] = AI_TAGS[status.state] || ['info', status.state];
+  return `<div style="display:flex;flex-direction:column;gap:10px;padding:16px 18px;border:1px solid var(--line-3);border-radius:12px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+      <span style="font-size:16px;font-weight:500">${title}</span><span class="tag ${kind}">${label}</span></div>
+    <span style="font-size:14px;color:var(--ink-2);line-height:1.45">${esc(status.detail)}</span>${extra || ''}</div>`;
+}
+
+function screenAi() {
+  const ai = S.ai;
+  let body;
+  if (!ai) {
+    body = `<div class="sub" style="display:flex;align-items:center;gap:10px">
+      <svg class="spin" width="18" height="18" viewBox="0 0 26 26"><circle cx="13" cy="13" r="12" fill="none" stroke="#161616" stroke-width="2" stroke-dasharray="20 80" stroke-linecap="round"/></svg>
+      Checking Claude Desktop and Claude Code…</div>`;
+  } else {
+    const pending = ['desktop', 'code'].filter((t) => AI_CONNECTABLE.has(ai[t].state));
+    const outdated = pending.some((t) => ai[t].state === 'outdated');
+    // The command to run by hand, where the button cannot run it.
+    const codeExtra = ['not_found', 'error'].includes(ai.code.state) ? codeBox('ai-cli', ai.code.command) : '';
+    body = `
+      ${ai.warning ? `<div class="alert">${esc(ai.warning)}</div>` : ''}
+      <div style="display:flex;flex-direction:column;gap:10px">
+        ${aiRow('Claude Desktop', ai.desktop)}
+        ${aiRow('Claude Code', ai.code, codeExtra)}
+      </div>
+      <button class="btn-primary" style="width:100%" ${pending.length && !S.aiBusy ? '' : 'disabled'} onclick="connectAi()">
+        ${S.aiBusy ? 'Connecting…' : pending.length ? (outdated ? 'Update connection' : 'Connect')
+          : ['desktop', 'code'].some((t) => ai[t].state === 'connected') ? I.tick + ' Connected' : 'Nothing to connect'}</button>
+      <details style="font-size:14px;color:var(--ink-2)">
+        <summary style="cursor:pointer">Other apps (Cursor, VS Code, …)</summary>
+        <p style="margin:10px 0;line-height:1.5">Add this to the app's MCP settings:</p>
+        ${codeBox('ai-json', JSON.stringify(ai.config, null, 2))}
+      </details>`;
+  }
+  return `<div class="onb"><div class="onb-card">
+    <div style="display:flex;justify-content:space-between;align-items:center">${brand()}<span class="sub">Settings</span></div>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <h1 style="margin:0;font-size:34px;font-weight:500;letter-spacing:-0.025em;line-height:1.1">Connect to Claude</h1>
+      <p style="margin:0;font-size:16px;color:var(--ink-2);line-height:1.5">Ask Claude about your deadlines, how a module is graded, or anything in the course material. Claude starts Modboard in the background when it needs it, so this window does not have to be open. Answers are as fresh as your last sync.</p>
+    </div>
+    ${body}
+    ${S.error ? `<div class="alert">${esc(S.error)}</div>` : ''}
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+      <a href="https://fynnfischer.github.io/modboard/mcp.html" target="_blank" rel="noopener" style="font-size:14px;display:flex;align-items:center;gap:6px">How it works ${I.ext}</a>
+      <button class="btn-ghost" onclick="set({screen:'settings',error:'',copied:''})">${I.back} Back</button>
     </div>
   </div></div>`;
 }
@@ -356,14 +455,26 @@ function poll() {
   }, 1200);
 }
 
+/* A stop the user has to fix outside Modboard: an empty credit balance or a
+   key Anthropic rejects. Each gets its own title and the one button that
+   fixes it; "Try again" alone would only fail the same way. */
+const PROBLEMS = {
+  credits: { title: 'Out of Anthropic credits',
+    action: (p) => `<a class="btn-primary" href="${esc(p.url)}" target="_blank" rel="noopener" style="text-decoration:none">Add credits ${I.ext}</a>
+      <button class="btn-ghost" onclick="startSync()">${I.sync} Try again</button>` },
+  api_key: { title: 'API key not accepted',
+    action: () => `<button class="btn-primary" onclick="set({screen:'apikey',apiKey:'',keyError:''})">${I.key} Enter a new key</button>` }
+};
+
 function screenPulling() {
   const sync = S.sync || { percent: 0, stages: [] };
   const failed = !!sync.error;
+  const problem = failed && sync.problem && PROBLEMS[sync.problem.kind] ? sync.problem : null;
   return `<div class="onb"><div class="onb-card">
     ${brand()}
     <div style="display:flex;flex-direction:column;gap:14px">
       <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px">
-        <h1 style="margin:0;font-size:30px;font-weight:500;letter-spacing:-0.02em">${failed ? 'Sync stopped' : 'Pulling your data'}</h1>
+        <h1 style="margin:0;font-size:30px;font-weight:500;letter-spacing:-0.02em">${problem ? PROBLEMS[problem.kind].title : failed ? 'Sync stopped' : 'Pulling your data'}</h1>
         <span style="font-size:40px;font-weight:500;letter-spacing:-0.03em">${sync.percent}%</span>
       </div>
       <div style="height:6px;border-radius:3px;background:var(--line);overflow:hidden"><div style="height:6px;width:${sync.percent}%;background:${failed ? '#B42318' : 'var(--ink-solid)'};transition:width .5s"></div></div>
@@ -381,9 +492,9 @@ function screenPulling() {
           <div style="font-size:13px;color:${s.status === 'failed' ? '#B42318' : 'var(--muted)'};text-align:right;max-width:55%">${esc(detail)}</div></div>`;
   }).join('')}
     </div>
-    ${failed ? `<div class="alert">${esc(sync.error)}</div>
+    ${failed ? `<div class="alert">${esc(problem ? problem.message : sync.error)}</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
-        <button class="btn-primary" onclick="startSync()">${I.sync} Try again</button>
+        ${problem ? PROBLEMS[problem.kind].action(problem) : `<button class="btn-primary" onclick="startSync()">${I.sync} Try again</button>`}
         ${courses().length ? `<button class="btn-ghost" onclick="set({screen:'overview'})">Open the dashboard anyway</button>` : ''}
       </div>`
       : ''}
@@ -739,6 +850,7 @@ function render() {
   else if (sc === 'start') html = screenStart();
   else if (sc === 'syncmode') html = screenSyncMode();
   else if (sc === 'settings') html = screenSettings();
+  else if (sc === 'ai') html = screenAi();
   else if (sc === 'signedout') html = screenSignedOut();
   else if (sc === 'pulling') html = screenPulling();
   else html = `<div class="shell">${sidebar()}<main>${sc === 'course' ? screenCourse() : screenOverview()}</main></div>`;
